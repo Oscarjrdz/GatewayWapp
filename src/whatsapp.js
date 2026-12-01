@@ -6,7 +6,7 @@ const fs = require('fs');
 const qrcode = require('qrcode');
 const crypto = require('crypto');
 const { SocksProxyAgent } = require('socks-proxy-agent');
-const { getInstances, updateInstance, isManualPresence } = require('./store');
+const { getInstances, updateInstance, isManualPresence, isAutoReadDisabled } = require('./store');
 const { sendWebhook } = require('./webhook');
 const { setFirstConnected, skipWarmup, recordMessageReceived, recordKnownContact } = require('./antiban');
 
@@ -261,8 +261,9 @@ const createSession = async (id) => {
         
         // AUTO-READ: Mark incoming messages as "seen" (anti-ban: simulates real user behavior)
         // Whapi recommends: "Send read confirmation ('seen') to appear as an active, real account"
-        // EXCEPTION: Manual presence instances (Candidatic Door) handle read receipts themselves
-        if (!isManualPresence(id)) {
+        // EXCEPTION: Manual-presence instances (Candidatic Door) and auto-read-disabled
+        // instances (e.g. DIABLITO PUNTOS) handle read receipts themselves on demand.
+        if (!isAutoReadDisabled(id)) {
             const readKeys = messages
                 .filter(m => !m.key.fromMe && m.key.remoteJid !== 'status@broadcast')
                 .map(m => m.key);

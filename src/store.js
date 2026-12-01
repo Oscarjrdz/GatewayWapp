@@ -15,10 +15,27 @@ const MANUAL_PRESENCE_INSTANCES = new Set([
 
 function isManualPresence(instanceId) {
     // Strip 'instance' prefix if present
-    const cleanId = instanceId?.startsWith('instance') 
-        ? instanceId.replace('instance', '') 
+    const cleanId = instanceId?.startsWith('instance')
+        ? instanceId.replace('instance', '')
         : instanceId;
     return MANUAL_PRESENCE_INSTANCES.has(cleanId);
+}
+
+// ─── Auto-Read Disabled Mode ─────────────────────────────────────────────────
+// Instances here will NOT auto-mark incoming messages as read (no blue ticks on
+// arrival). Unlike MANUAL_PRESENCE, this does NOT disable outgoing typing
+// simulation — only the auto-read. The client marks read on demand via
+// POST /:instanceId/messages/read when a human opens the chat.
+// (Manual-presence instances already skip auto-read, so they're included too.)
+const AUTO_READ_DISABLED_INSTANCES = new Set([
+    '2ee476beb9',  // DIABLITO PUNTOS — operator marks read manually
+]);
+
+function isAutoReadDisabled(instanceId) {
+    const cleanId = instanceId?.startsWith('instance')
+        ? instanceId.replace('instance', '')
+        : instanceId;
+    return isManualPresence(cleanId) || AUTO_READ_DISABLED_INSTANCES.has(cleanId);
 }
 
 const defaultSettings = {
@@ -122,6 +139,8 @@ module.exports = {
     defaultSettings,
     flushNow,
     isManualPresence,
-    MANUAL_PRESENCE_INSTANCES
+    isAutoReadDisabled,
+    MANUAL_PRESENCE_INSTANCES,
+    AUTO_READ_DISABLED_INSTANCES
 };
 
