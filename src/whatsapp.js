@@ -1,4 +1,4 @@
-const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, makeCacheableSignalKeyStore, downloadMediaMessage } = require('@whiskeysockets/baileys');
+const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, fetchLatestWaWebVersion, makeCacheableSignalKeyStore, downloadMediaMessage } = require('@whiskeysockets/baileys');
 const pino = require('pino');
 const NodeCache = require('node-cache');
 const path = require('path');
@@ -87,7 +87,21 @@ const createSession = async (id) => {
     }
 
     const { state, saveCreds } = await useMultiFileAuthState(sessionDir);
-    const { version } = await fetchLatestBaileysVersion();
+
+    // ─── WhatsApp Web Version (LIVE) ──────────────────────────────────────────
+    // fetchLatestBaileysVersion() returns a hard-coded/cached WA Web version that
+    // goes stale and gets rejected by WhatsApp with HTTP 405 (handshake refused
+    // BEFORE the QR is emitted → "disconnected, no QR" loop). Query the live WA
+    // Web version instead, falling back to the Baileys-bundled one if the live
+    // lookup fails. (Outage observed 2026-11-30/12-01.)
+    let version;
+    try {
+        ({ version } = await fetchLatestWaWebVersion({}));
+        console.log(`[${id}] Using LIVE WA Web version: ${JSON.stringify(version)}`);
+    } catch (err) {
+        ({ version } = await fetchLatestBaileysVersion());
+        console.log(`[${id}] Live WA version lookup failed (${err.message}); falling back to Baileys version: ${JSON.stringify(version)}`);
+    }
 
     // ─── Residential Proxy Support ───────────────────────────────────────────
     // Set PROXY_URL env var in Railway to route through your home IP
