@@ -2,7 +2,7 @@ const express = require('express');
 const { getInstances, updateInstance, deleteInstance, defaultSettings } = require('./store');
 const { createSession, getSessionState, getSessionQr, getSocket, deleteSession, forceReconnect } = require('./whatsapp');
 const { v4: uuidv4 } = require('uuid');
-const { sendSafe, canSendNow, getHealthReport, calculateRiskScore, getMetrics, skipWarmup, getQueue, humanize, humanizeAfter, fingerprintText } = require('./antiban');
+const { sendSafe, canSendNow, getHealthReport, calculateRiskScore, getMetrics, skipWarmup, getQueue, humanize, humanizeAfter, fingerprintText, recordMessageSent } = require('./antiban');
 
 const requireAuth = (req, res, next) => {
     let instanceId = req.params.instanceId;
@@ -30,11 +30,79 @@ const formatJid = (number) => {
     if (!number) return '';
     let numStr = number.toString();
     if (numStr.includes('@c.us')) numStr = numStr.replace('@c.us', '@s.whatsapp.net');
-    
+
     let parts = numStr.split('@');
     let bare = parts[0].replace(/[^0-9]/g, '');
     let domain = parts[1] || (bare.length > 18 ? 'g.us' : 's.whatsapp.net');
     return `${bare}@${domain}`;
+};
+
+// ─── WhatsApp Status (Stories) — Anti-Ban Helpers ────────────────────────────
+// A status is a SINGLE message to status@broadcast carrying a participant list
+// (statusJidList). The ban risk is NOT the post itself but: (a) a huge list
+// (2000-3000 JIDs = bot pattern), (b) invalid/group JIDs in the list,
+// (c) posting from a datacenter IP with no warmup, and (d) rapid re-posting.
+// See Baileys issue #2309. We mitigate all four below.
+
+// Cap the audience well under the ~2k that trips WhatsApp's spam heuristics.
+const STATUS_MAX_AUDIENCE = 500;
+// Minimum seconds between two status posts on the same instance (anti-accidental-spam).
+const STATUS_MIN_INTERVAL_MS = 30000;
+// Last-post timestamp per instance (in-memory; resets on restart).
+const _lastStatusPostAt = {};
+
+// Normalize any input to a canonical personal-user JID, or null if it is not
+// a valid status recipient (groups, newsletters, status itself, empty → dropped).
+const normalizeUserJid = (input) => {
+    if (!input) return null;
+    const jid = formatJid(input);
+    if (!jid || !jid.endsWith('@s.whatsapp.net')) return null; // drops @g.us / @newsletter
+    const bare = jid.split('@')[0];
+    if (!bare || bare.length < 8) return null; // not a plausible phone number
+    return jid;
+};
+
+/**
+ * Build the ban-safe audience (statusJidList) for a status post.
+ * - If the caller passes `contacts`, we use (and validate) that list.
+ * - If not, we default to the instance's REAL known contacts (people who have
+ *   messaged this number) — the way a real phone behaves — instead of nobody.
+ * - Always includes the bot's own JID (so the post shows on the linked phone).
+ * - Dedupes and caps at STATUS_MAX_AUDIENCE.
+ * Returns { jidList, total, truncated, source }.
+ */
+const buildStatusAudience = (sock, instanceId, contacts) => {
+    const set = new Set();
+    let source;
+
+    if (Array.isArray(contacts) && contacts.length > 0) {
+        source = 'explicit';
+        for (const c of contacts) {
+            const jid = normalizeUserJid(c);
+            if (jid) set.add(jid);
+        }
+    } else {
+        // Default audience: real contacts who have interacted with this number.
+        source = 'known-contacts';
+        const known = getMetrics(instanceId)?.knownContacts;
+        if (known) {
+            for (const c of known) {
+                const jid = normalizeUserJid(c);
+                if (jid) set.add(jid);
+            }
+        }
+    }
+
+    // Always include the linked phone so the status is visible on the device.
+    const botJid = sock.user?.id ? sock.user.id.split(':')[0] + '@s.whatsapp.net' : null;
+    if (botJid) set.add(botJid);
+
+    let jidList = Array.from(set);
+    const total = jidList.length;
+    const truncated = total > STATUS_MAX_AUDIENCE;
+    if (truncated) jidList = jidList.slice(0, STATUS_MAX_AUDIENCE);
+
+    return { jidList, total, truncated, source };
 };
 
 const initRoutes = (app) => {
@@ -420,17 +488,28 @@ const initRoutes = (app) => {
         }
     });
 
-    // Publish WhatsApp Status (Story)
+    // Publish WhatsApp Status (Story) — Anti-Ban Protected
     app.post('/:instanceId/stories', requireAuth, async (req, res) => {
-        const { type, text, image, video, caption, color, font, contacts } = req.body;
-        // type: 'text', 'image', 'video'
-        
+        const { type, text, image, video, caption, color, font, contacts, ptt } = req.body;
+        // type: 'text' | 'image' | 'video' | 'audio'
+
         const sock = getSocket(req.instanceId);
         if (!sock) return res.status(400).json({ error: 'Session not active' });
 
+        // ── Guard 1: cooldown — prevents accidental rapid re-posting ──
+        const lastAt = _lastStatusPostAt[req.instanceId] || 0;
+        const sinceLast = Date.now() - lastAt;
+        if (sinceLast < STATUS_MIN_INTERVAL_MS) {
+            return res.status(429).json({
+                error: 'Status cooldown active',
+                reason: `Wait ${Math.ceil((STATUS_MIN_INTERVAL_MS - sinceLast) / 1000)}s before posting another status.`,
+                retryAfterMs: STATUS_MIN_INTERVAL_MS - sinceLast
+            });
+        }
+
         try {
             let mediaTypeOptions = null;
-            
+
             // Clean Base64 Data URI if present
             const cleanBase64 = (str) => {
                 if (typeof str === 'string' && str.includes('base64,')) {
@@ -449,12 +528,12 @@ const initRoutes = (app) => {
                     parsedColor = parseInt(cleanHex, 16) || 0xFF5733;
                 }
             }
-            
+
             if (type === 'text' && text) {
-                mediaTypeOptions = { 
+                mediaTypeOptions = {
                     text: text,
                     backgroundColor: parsedColor,
-                    font: font || 1 
+                    font: font || 1
                 };
             } else if (type === 'image' && image) {
                 const imgStr = typeof image === 'string' ? image : '';
@@ -468,22 +547,38 @@ const initRoutes = (app) => {
                 return res.status(400).json({ error: "Missing required payload: text, image or video depending on the 'type'." });
             }
 
-            let jidList = (contacts || []).map(formatJid);
-            
-            const botJid = sock.user.id.split(':')[0] + '@s.whatsapp.net';
-            if (!jidList.includes(botJid)) {
-                jidList.push(botJid);
+            // ── Guard 2: build a validated, capped, real audience ──
+            const audience = buildStatusAudience(sock, req.instanceId, contacts);
+            if (audience.jidList.length === 0) {
+                return res.status(400).json({
+                    error: 'Empty audience',
+                    reason: 'No valid recipients. Pass a "contacts" array of phone numbers, or wait until this number has known contacts (people who have messaged it).'
+                });
             }
 
             const msg = await sock.sendMessage('status@broadcast', mediaTypeOptions, {
-                statusJidList: jidList,
+                statusJidList: audience.jidList,
                 broadcast: true
             });
-            
+
+            // Record the post: cooldown clock + anti-ban metrics + counter.
+            _lastStatusPostAt[req.instanceId] = Date.now();
+            try { recordMessageSent(req.instanceId, 'status@broadcast'); } catch (_) {}
             const currentSent = req.instance.messages_sent || 0;
             updateInstance(req.instanceId, { messages_sent: currentSent + 1 });
-            
-            res.json({ success: true, status: 'published', id: msg?.key?.id, type });
+
+            res.json({
+                success: true,
+                status: 'published',
+                id: msg?.key?.id,
+                type,
+                audience: {
+                    sentTo: audience.jidList.length,
+                    source: audience.source,      // 'explicit' | 'known-contacts'
+                    truncated: audience.truncated, // true if list exceeded the safe cap
+                    cap: STATUS_MAX_AUDIENCE
+                }
+            });
         } catch (err) {
             res.status(500).json({ error: err.message });
         }
@@ -498,21 +593,18 @@ const initRoutes = (app) => {
         const { contacts } = req.body || {}; // Axios and Fetch allow body in DELETE
 
         try {
-            // For the revoke to reach the phone and the contacts, they must be specified exactly as in creation
-            let jidList = (contacts || []).map(formatJid);
-            const botJid = sock.user.id.split(':')[0] + '@s.whatsapp.net';
-            if (!jidList.includes(botJid)) {
-                jidList.push(botJid);
-            }
+            // For the revoke to reach the phone and the contacts, the audience must
+            // match the one used at creation — reuse the same validated builder.
+            const audience = buildStatusAudience(sock, req.instanceId, contacts);
 
-            await sock.sendMessage('status@broadcast', { 
-                delete: { 
-                    remoteJid: 'status@broadcast', 
-                    id: statusId, 
-                    fromMe: true 
-                } 
+            await sock.sendMessage('status@broadcast', {
+                delete: {
+                    remoteJid: 'status@broadcast',
+                    id: statusId,
+                    fromMe: true
+                }
             }, {
-                statusJidList: jidList,
+                statusJidList: audience.jidList,
                 broadcast: true
             });
             

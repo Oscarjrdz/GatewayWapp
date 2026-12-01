@@ -21,37 +21,77 @@ const path = require('path');
 const { isManualPresence } = require('./store');
 
 // ─── Configuration ───────────────────────────────────────────────────────────
+//
+// Values emulate the production-proven anti-ban profiles of baileys-antiban and
+// Evolution API (researched 2026-12). Every knob is overridable via env var so
+// the profile can be tuned — or fully reverted — WITHOUT a code change:
+//   • Revert to the old "instant / monitor-only" behaviour → set the delay vars
+//     (ANTIBAN_MIN_DELAY, ANTIBAN_MAX_DELAY, ANTIBAN_TYPING_MAX_MS) to 0.
+//   • Loosen the volume ceiling → raise ANTIBAN_MAX_PER_HOUR / _PER_DAY.
+//
+// Design goals for THIS gateway (interactive support bots, not cold blasters):
+//   • Snappy replies → first `burstAllowance` sends in a burst skip the delay.
+//   • No multi-minute stalls → fatigue pauses are OFF by default (opt-in).
+//   • Manual-presence instances (Candidatic Door) bypass queue delays entirely.
+//   • Rate ceiling never DROPS a message — it makes the queue WAIT.
+
+const envNum = (key, def) => {
+    const raw = process.env[key];
+    if (raw === undefined || raw === '') return def;
+    const v = Number(raw);
+    return Number.isFinite(v) ? v : def;
+};
 
 const DEFAULT_CONFIG = {
-    // Rate limits — MONITOR ONLY, never block
-    maxMessagesPerHour: 9999,
-    maxMessagesPerDay: 9999,
-    warningThreshold: 0.95,
-    
-    // Humanizer delays — ALL ZERO (instant sending)
-    typingDelayPerChar: 0,
-    typingMinDelay: 0,
-    typingMaxDelay: 0,
-    
-    // Smart delays — ALL ZERO (instant sending)
-    baseDelayMin: 0,
-    baseDelayMax: 0,
-    
-    // Fatigue simulation — disabled (zero delays)
+    // Rate ceiling — a runaway BACKSTOP, not the pacer (the per-message delay
+    // below already enforces human rhythm). Set high so it only catches true
+    // runaway; the queue WAITS when hit, it never drops a message.
+    maxMessagesPerHour: envNum('ANTIBAN_MAX_PER_HOUR', 500),
+    maxMessagesPerDay: envNum('ANTIBAN_MAX_PER_DAY', 5000),
+    warningThreshold: 0.9,
+
+    // Humanizer — "escribiendo…" indicator + length-based delay (~45 WPM ≈ 60ms/char).
+    typingDelayPerChar: envNum('ANTIBAN_TYPING_MS_PER_CHAR', 60),
+    typingMinDelay: envNum('ANTIBAN_TYPING_MIN_MS', 900),
+    typingMaxDelay: envNum('ANTIBAN_TYPING_MAX_MS', 4000),
+
+    // Inter-message delay — Gaussian jitter between queued sends (baileys-antiban: 1.5–5s).
+    baseDelayMin: envNum('ANTIBAN_MIN_DELAY', 1200),
+    baseDelayMax: envNum('ANTIBAN_MAX_DELAY', 4000),
+
+    // Burst allowance — first N sends in a burst skip the inter-message delay
+    // (keeps live replies instant); resets after `burstWindowMs` of idle.
+    burstAllowance: envNum('ANTIBAN_BURST_ALLOWANCE', 3),
+    burstWindowMs: envNum('ANTIBAN_BURST_WINDOW_MS', 60000),
+
+    // New-chat penalty — extra delay before the FIRST message to an unknown JID.
+    newChatPenaltyMs: envNum('ANTIBAN_NEW_CHAT_PENALTY_MS', 2500),
+
+    // Fatigue simulation — OFF by default (would stall interactive bots for
+    // minutes). Opt-in per deployment by setting the *_MS env vars > 0.
     burstPauseEvery: 20,
-    burstPauseMin: 0,
-    burstPauseMax: 0,
-    longBreakEvery: 50,
-    longBreakMin: 0,
-    longBreakMax: 0,
-    
-    // Warm-up — disabled (all unlimited from day 1)
-    warmupSchedule: [],
-    
+    burstPauseMin: envNum('ANTIBAN_BURST_PAUSE_MIN_MS', 0),
+    burstPauseMax: envNum('ANTIBAN_BURST_PAUSE_MAX_MS', 0),
+    longBreakEvery: 60,
+    longBreakMin: envNum('ANTIBAN_LONG_BREAK_MIN_MS', 0),
+    longBreakMax: envNum('ANTIBAN_LONG_BREAK_MAX_MS', 0),
+
+    // Warm-up — gradual 7-day ramp for NEW numbers (existing numbers auto-skip
+    // via skipWarmup() on startup). Emulates baileys-antiban / Evolution ramp.
+    warmupSchedule: process.env.ANTIBAN_WARMUP_OFF === 'true' ? [] : [
+        { days: 1, maxPerDay: envNum('ANTIBAN_WARMUP_D1', 20) },
+        { days: 2, maxPerDay: 36 },
+        { days: 3, maxPerDay: 65 },
+        { days: 4, maxPerDay: 117 },
+        { days: 5, maxPerDay: 210 },
+        { days: 6, maxPerDay: 378 },
+        { days: 7, maxPerDay: 680 },
+    ],
+
     // Queue
     maxQueueSize: 1000,
     queueProcessIntervalMs: 0,
-    
+
     // Priority (lower = higher priority)
     PRIORITY_REPLY: 1,
     PRIORITY_NORMAL: 5,
@@ -128,6 +168,7 @@ function getMetrics(instanceId) {
             dayStartedAt: Date.now(),
             totalSentLifetime: 0,
             consecutiveCount: 0,       // For fatigue simulation
+            burstCount: 0,             // For burst allowance (snappy replies)
             firstConnectedAt: null,    // For warm-up protocol
             lastMessageAt: null,
             recentMessages: [],        // Timestamps of last 100 messages for analysis
@@ -314,28 +355,52 @@ function recordKnownContact(instanceId, jid) {
 
 /**
  * Calculates the delay to wait BEFORE sending the next message.
- * Includes fatigue simulation (longer pauses every N messages).
+ * Layers: fatigue pauses → burst allowance → Gaussian base delay → new-chat penalty.
+ * @param {string} instanceId
+ * @param {string} [recipientJid] - used to apply the new-chat penalty
+ * @param {object} [config]
  */
-function calculateSmartDelay(instanceId, config = DEFAULT_CONFIG) {
+function calculateSmartDelay(instanceId, recipientJid, config = DEFAULT_CONFIG) {
     const metrics = getMetrics(instanceId);
     const count = metrics.consecutiveCount;
-    
-    // Long break every N messages
-    if (count > 0 && count % config.longBreakEvery === 0) {
+    const now = Date.now();
+
+    // Reset the burst counter after a period of idle (a new conversation burst).
+    if (!metrics.lastMessageAt || (now - metrics.lastMessageAt) > config.burstWindowMs) {
+        metrics.burstCount = 0;
+    }
+
+    // Long break every N messages (opt-in; 0 = disabled)
+    if (config.longBreakMax > 0 && count > 0 && count % config.longBreakEvery === 0) {
         const breakMs = randomDelay(config.longBreakMin, config.longBreakMax);
         console.log(`[AntiBan][${instanceId}] 🛏️ Long break: ${Math.round(breakMs / 1000)}s after ${count} consecutive messages`);
         return breakMs;
     }
-    
-    // Burst pause every N messages
-    if (count > 0 && count % config.burstPauseEvery === 0) {
+
+    // Burst pause every N messages (opt-in; 0 = disabled)
+    if (config.burstPauseMax > 0 && count > 0 && count % config.burstPauseEvery === 0) {
         const pauseMs = randomDelay(config.burstPauseMin, config.burstPauseMax);
         console.log(`[AntiBan][${instanceId}] ☕ Burst pause: ${Math.round(pauseMs / 1000)}s after ${count} consecutive messages`);
         return pauseMs;
     }
-    
-    // Normal jittered delay between messages
-    return randomDelay(config.baseDelayMin, config.baseDelayMax);
+
+    // Burst allowance — let the first few sends of a burst go instantly so live
+    // replies stay snappy; only start pacing once the burst is "used up".
+    if (metrics.burstCount < config.burstAllowance) {
+        metrics.burstCount++;
+        return 0;
+    }
+
+    // Normal Gaussian-jittered delay between messages.
+    let delay = randomDelay(config.baseDelayMin, config.baseDelayMax);
+
+    // New-chat penalty — a human types slower/pauses before messaging someone new.
+    if (recipientJid && config.newChatPenaltyMs > 0) {
+        const seen = metrics.uniqueRecipients.has(recipientJid) || metrics.knownContacts.has(recipientJid);
+        if (!seen) delay += config.newChatPenaltyMs;
+    }
+
+    return delay;
 }
 
 // ─── Layer 4: Content Fingerprint Variation ──────────────────────────────────
@@ -618,8 +683,11 @@ class MessageQueue extends EventEmitter {
                     continue;
                 }
                 
-                // Calculate smart delay
-                const delay = calculateSmartDelay(this.instanceId, this.config);
+                // Calculate smart delay. Manual-presence instances (e.g. Candidatic
+                // Door) pace themselves, so we don't add queue delay for them.
+                const delay = isManualPresence(this.instanceId)
+                    ? 0
+                    : calculateSmartDelay(this.instanceId, job.jid, this.config);
                 if (delay > 0) {
                     console.log(`[AntiBan][${this.instanceId}] ⏱️ Delay: ${Math.round(delay / 1000)}s before next message (queue: ${this.queue.length})`);
                     await new Promise(r => setTimeout(r, delay));
