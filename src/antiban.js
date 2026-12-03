@@ -50,14 +50,16 @@ const DEFAULT_CONFIG = {
     maxMessagesPerDay: envNum('ANTIBAN_MAX_PER_DAY', 5000),
     warningThreshold: 0.9,
 
-    // Humanizer — "escribiendo…" indicator + length-based delay (~45 WPM ≈ 60ms/char).
-    typingDelayPerChar: envNum('ANTIBAN_TYPING_MS_PER_CHAR', 60),
-    typingMinDelay: envNum('ANTIBAN_TYPING_MIN_MS', 900),
-    typingMaxDelay: envNum('ANTIBAN_TYPING_MAX_MS', 4000),
+    // Humanizer — "escribiendo…" indicator + length-based delay.
+    // Bajado (2026-12-02): poco volumen de mensajes → priorizamos respuestas
+    // rápidas. Deja un toque breve de "escribiendo…" (máx 0.7s) sin frenar.
+    typingDelayPerChar: envNum('ANTIBAN_TYPING_MS_PER_CHAR', 15),
+    typingMinDelay: envNum('ANTIBAN_TYPING_MIN_MS', 200),
+    typingMaxDelay: envNum('ANTIBAN_TYPING_MAX_MS', 700),
 
-    // Inter-message delay — Gaussian jitter between queued sends (baileys-antiban: 1.5–5s).
-    baseDelayMin: envNum('ANTIBAN_MIN_DELAY', 1200),
-    baseDelayMax: envNum('ANTIBAN_MAX_DELAY', 4000),
+    // Inter-message delay — jitter entre envíos encolados. Bajado casi a cero.
+    baseDelayMin: envNum('ANTIBAN_MIN_DELAY', 0),
+    baseDelayMax: envNum('ANTIBAN_MAX_DELAY', 300),
 
     // Burst allowance — first N sends in a burst skip the inter-message delay
     // (keeps live replies instant); resets after `burstWindowMs` of idle.
@@ -65,7 +67,7 @@ const DEFAULT_CONFIG = {
     burstWindowMs: envNum('ANTIBAN_BURST_WINDOW_MS', 60000),
 
     // New-chat penalty — extra delay before the FIRST message to an unknown JID.
-    newChatPenaltyMs: envNum('ANTIBAN_NEW_CHAT_PENALTY_MS', 2500),
+    newChatPenaltyMs: envNum('ANTIBAN_NEW_CHAT_PENALTY_MS', 400),
 
     // Fatigue simulation — OFF by default (would stall interactive bots for
     // minutes). Opt-in per deployment by setting the *_MS env vars > 0.
@@ -251,7 +253,7 @@ async function humanizeAfter(instanceId, sock, jid) {
     if (DEFAULT_CONFIG.typingMaxDelay === 0) return;
     if (isManualPresence(instanceId)) return;
     try {
-        await new Promise(r => setTimeout(r, randomDelay(200, 500)));
+        await new Promise(r => setTimeout(r, randomDelay(100, 250)));
         await sock.sendPresenceUpdate('paused', jid);
     } catch (err) {
         // Silent — non-critical
