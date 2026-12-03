@@ -53,13 +53,13 @@ const DEFAULT_CONFIG = {
     // Humanizer — "escribiendo…" indicator + length-based delay.
     // Bajado (2026-12-02): poco volumen de mensajes → priorizamos respuestas
     // rápidas. Deja un toque breve de "escribiendo…" (máx 0.7s) sin frenar.
-    typingDelayPerChar: envNum('ANTIBAN_TYPING_MS_PER_CHAR', 15),
-    typingMinDelay: envNum('ANTIBAN_TYPING_MIN_MS', 200),
-    typingMaxDelay: envNum('ANTIBAN_TYPING_MAX_MS', 700),
+    typingDelayPerChar: envNum('ANTIBAN_TYPING_MS_PER_CHAR', 8),
+    typingMinDelay: envNum('ANTIBAN_TYPING_MIN_MS', 100),
+    typingMaxDelay: envNum('ANTIBAN_TYPING_MAX_MS', 400),
 
     // Inter-message delay — jitter entre envíos encolados. Bajado casi a cero.
     baseDelayMin: envNum('ANTIBAN_MIN_DELAY', 0),
-    baseDelayMax: envNum('ANTIBAN_MAX_DELAY', 300),
+    baseDelayMax: envNum('ANTIBAN_MAX_DELAY', 150),
 
     // Burst allowance — first N sends in a burst skip the inter-message delay
     // (keeps live replies instant); resets after `burstWindowMs` of idle.
@@ -67,7 +67,7 @@ const DEFAULT_CONFIG = {
     burstWindowMs: envNum('ANTIBAN_BURST_WINDOW_MS', 60000),
 
     // New-chat penalty — extra delay before the FIRST message to an unknown JID.
-    newChatPenaltyMs: envNum('ANTIBAN_NEW_CHAT_PENALTY_MS', 400),
+    newChatPenaltyMs: envNum('ANTIBAN_NEW_CHAT_PENALTY_MS', 200),
 
     // Fatigue simulation — OFF by default (would stall interactive bots for
     // minutes). Opt-in per deployment by setting the *_MS env vars > 0.
@@ -253,7 +253,7 @@ async function humanizeAfter(instanceId, sock, jid) {
     if (DEFAULT_CONFIG.typingMaxDelay === 0) return;
     if (isManualPresence(instanceId)) return;
     try {
-        await new Promise(r => setTimeout(r, randomDelay(100, 250)));
+        await new Promise(r => setTimeout(r, randomDelay(50, 150)));
         await sock.sendPresenceUpdate('paused', jid);
     } catch (err) {
         // Silent — non-critical
