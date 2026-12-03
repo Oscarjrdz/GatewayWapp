@@ -1395,6 +1395,23 @@ const initRoutes = (app) => {
         res.json({ success: true, message: 'Settings saved' });
     });
 
+    // ─── Deploy / Version Health ─────────────────────────────────────────────────
+    // Endpoint publico (sin auth) para VERIFICAR que un deploy aterrizo: expone
+    // uptime del proceso + version de Baileys instalada. Los contadores de mensajes
+    // se persisten a disco (store.js) y NO se reinician, por lo que no servian como
+    // senal de reinicio. uptime bajo aqui = contenedor recien arrancado.
+    app.get('/health', (req, res) => {
+        let baileysVersion = 'unknown';
+        try { baileysVersion = require('@whiskeysockets/baileys/package.json').version; } catch { /* noop */ }
+        res.json({
+            ok: true,
+            uptime_seconds: Math.round(process.uptime()),
+            started_at: new Date(Date.now() - process.uptime() * 1000).toISOString(),
+            baileys_version: baileysVersion,
+            node_version: process.version
+        });
+    });
+
     // ─── Anti-Ban Health Monitor ─────────────────────────────────────────────────
 
     // Get real-time anti-ban health status for all instances
