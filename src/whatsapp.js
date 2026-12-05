@@ -38,6 +38,10 @@ function getBackoffDelay(instanceId) {
 const logger = pino({ level: 'silent' });
 
 const getSessionState = (id) => {
+    // A paused instance keeps its credentials on disk but has no live socket;
+    // report it as 'paused' so the dashboard/MCP can distinguish it from a
+    // number that simply dropped offline and is trying to reconnect.
+    if (getInstances()[id]?.paused) return 'paused';
     if (!sessions[id]) return 'disconnected';
     return sessions[id].status;
 };
@@ -65,6 +69,13 @@ const loadSessions = async () => {
 };
 
 const createSession = async (id) => {
+    // Honor the pause flag: a paused instance must never (re)spawn a socket,
+    // even if a backoff timer or loadSessions fires while it is paused.
+    if (getInstances()[id]?.paused) {
+        console.log(`[${id}] Instance is paused; skipping session creation.`);
+        return;
+    }
+
     if (sessions[id] && sessions[id].status !== 'disconnected') {
         // If session has been stuck in 'loading' for > 60s, treat as dead
         const stuckThreshold = 60000;
@@ -226,12 +237,12 @@ const createSession = async (id) => {
             }
             
             const instances = getInstances();
-            if (instances[id]) {
+            if (instances[id] && !instances[id].paused) {
                 const delay = getBackoffDelay(id);
                 console.log(`[${id}] Reconnecting in ${Math.round(delay/1000)}s (attempt ${retryCounters[id]})...`);
                 setTimeout(() => createSession(id), delay);
             } else {
-                console.log(`[${id}] Instance removed from store. Stopping reconnection.`);
+                console.log(`[${id}] Instance ${instances[id] ? 'paused' : 'removed from store'}. Stopping reconnection.`);
                 delete retryCounters[id];
             }
         } else if (connection === 'open') {
@@ -624,11 +635,38 @@ const forceReconnect = async (id) => {
     console.log(`[${id}] Fresh session created. QR should be available now.`);
 };
 
+// Pause: take the instance offline (close the socket) WITHOUT deleting its
+// credentials, and set a persisted `paused` flag so it will not auto-reconnect
+// (see the close handler and createSession guard). The linked phone stays
+// paired — resumeSession reconnects without a new QR.
+const pauseSession = async (id) => {
+    console.log(`[${id}] PAUSE: taking instance offline (credentials kept).`);
+    updateInstance(id, { paused: true });   // set BEFORE ending the socket so the
+    delete retryCounters[id];                 // close handler sees it and skips reconnect
+    if (sessions[id]) {
+        if (sessions[id].sock) {
+            try { sessions[id].sock.end(undefined); } catch (_) {}
+        }
+        delete sessions[id];
+    }
+    return { paused: true };
+};
+
+// Resume a paused instance: clear the flag and reconnect using the stored
+// credentials (no QR needed unless the pairing expired meanwhile).
+const resumeSession = async (id) => {
+    console.log(`[${id}] RESUME: bringing instance back online.`);
+    updateInstance(id, { paused: false });
+    delete retryCounters[id];
+    await createSession(id);
+    return { paused: false };
+};
+
 const formatJid = (number) => {
     if (!number) return '';
     let numStr = number.toString();
     if (numStr.includes('@c.us')) numStr = numStr.replace('@c.us', '@s.whatsapp.net');
-    
+
     let parts = numStr.split('@');
     let bare = parts[0].replace(/[^0-9]/g, '');
     let domain = parts[1] || (bare.length > 18 ? 'g.us' : 's.whatsapp.net');
@@ -640,6 +678,8 @@ module.exports = {
     createSession,
     deleteSession,
     forceReconnect,
+    pauseSession,
+    resumeSession,
     getSessionState,
     getSessionQr,
     getSocket,

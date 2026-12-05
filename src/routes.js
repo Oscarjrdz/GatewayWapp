@@ -3,6 +3,7 @@ const { getInstances, updateInstance, deleteInstance, defaultSettings } = requir
 const { createSession, getSessionState, getSessionQr, getSocket, deleteSession, forceReconnect } = require('./whatsapp');
 const { v4: uuidv4 } = require('uuid');
 const { sendSafe, canSendNow, getHealthReport, calculateRiskScore, getMetrics, skipWarmup, getQueue, humanize, humanizeAfter, fingerprintText, recordMessageSent } = require('./antiban');
+const { registerMcpRoutes } = require('./mcp');
 
 const requireAuth = (req, res, next) => {
     let instanceId = req.params.instanceId;
@@ -106,6 +107,10 @@ const buildStatusAudience = (sock, instanceId, contacts) => {
 };
 
 const initRoutes = (app) => {
+    // MCP server para Grok (POST /mcp) + panel admin (/admin/mcp/config).
+    // Se monta primero; sus rutas son literales y no chocan con /:instanceId/*.
+    registerMcpRoutes(app);
+
     // Generate new instance
     app.post('/instances', async (req, res) => {
         const id = uuidv4().replace(/-/g, '').substring(0, 10);
