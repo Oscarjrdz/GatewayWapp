@@ -611,10 +611,18 @@ const deleteSession = async (id) => {
 // Force-reconnect: wipes credentials and forces a fresh QR code
 const forceReconnect = async (id) => {
     console.log(`[${id}] FORCE RECONNECT: Wiping session to generate fresh QR...`);
-    
+
+    // 0. Clear the pause flag. A force-reconnect is an explicit "revive this
+    //    instance" action, but createSession() bails out early when paused:true
+    //    — so without this a paused instance would get its credentials wiped and
+    //    never spawn a socket (no QR, bricked). Mirrors the MCP tool behavior.
+    if (getInstances()[id]?.paused) {
+        updateInstance(id, { paused: false });
+    }
+
     // 1. Stop backoff timers
     delete retryCounters[id];
-    
+
     // 2. Kill existing socket (without calling logout — we want to keep the instance)
     if (sessions[id]) {
         if (sessions[id].sock) {
